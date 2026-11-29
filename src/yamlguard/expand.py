@@ -9,6 +9,7 @@ from collections.abc import Mapping
 _ANCHOR_RE = re.compile(r"^&([A-Za-z_][A-Za-z0-9_.-]*)(?:\s+(.*))?$")
 _ALIAS_RE = re.compile(r"^\*([A-Za-z_][A-Za-z0-9_.-]*)$")
 _FLOW_RE = re.compile(r"^\[(.*)\]$")
+_INT_RE = re.compile(r"^[+-]?[0-9]+$")
 _INDENT = 2
 
 
@@ -32,9 +33,16 @@ def _limits(policy):
 
 
 def _strip_comment(text):
-    pos = text.find("#")
-    if pos >= 0:
-        return text[:pos].rstrip()
+    quote = None
+    for pos, char in enumerate(text):
+        if quote is not None:
+            if char == quote:
+                quote = None
+            continue
+        if char in "\"'":
+            quote = char
+        elif char == "#" and (pos == 0 or text[pos - 1] in " \t"):
+            return text[:pos].rstrip()
     return text
 
 
@@ -65,10 +73,9 @@ def _scalar(text):
         return True
     if lowered == "false":
         return False
-    try:
+    if _INT_RE.match(text):
         return int(text, 10)
-    except ValueError:
-        return text
+    return text
 
 
 def _split_key(text):
@@ -85,7 +92,7 @@ def _split_key(text):
             if not key:
                 raise _YamlError("syntax", "empty key")
             return key, text[pos + 1 :]
-    raise _YamlError("syntax", "missing key separator in " + text)
+    raise _YamlError("syntax", "missing key separator")
 
 
 def _resolve_alias(ref, anchors):
@@ -94,8 +101,8 @@ def _resolve_alias(ref, anchors):
         raise _YamlError("syntax", "malformed alias")
     name = match.group(1)
     if name not in anchors:
-        raise KeyError(name)
-    return anchors[name]
+        raise _YamlError("undefined-alias", "alias refers to an unknown anchor")
+    return copy.deepcopy(anchors[name])
 
 
 def _merge_source(ref, anchors):
@@ -156,6 +163,8 @@ def _parse_map(rows, index, indent, anchors):
         if key == "<<":
             merges.extend(_parse_merge(rest, anchors))
             continue
+        if key in own:
+            raise _YamlError("duplicate-key", "duplicate key")
         anchor = None
         if rest.startswith("&"):
             match = _ANCHOR_RE.match(rest)
@@ -175,14 +184,19 @@ def _parse_map(rows, index, indent, anchors):
                 raise _YamlError("syntax", "scalar value followed by a block")
             value = _scalar(rest)
         if anchor is not None:
-            anchors[anchor] = copy.deepcopy(value)
+            anchors[anchor] = value
         own[key] = value
     if index < len(rows) and rows[index][0] > indent:
         raise _YamlError("syntax", "unexpected indentation")
-    result = dict(own)
+    # Earlier merge sources win over later ones, and the mapping's own keys
+    # win over every merged source regardless of where ``<<`` was written.
+    result = {}
     for source in merges:
         for name, value in source.items():
-            result[name] = value
+            if name not in result:
+                result[name] = copy.deepcopy(value)
+    for name, value in own.items():
+        result[name] = value
     return result, index
 
 
@@ -203,9 +217,9 @@ def _size(node):
 
 
 def _check_limits(value, limits):
-    if _depth(value) > limits["max_depth"] + 1:
+    if _depth(value) > limits["max_depth"]:
         raise _YamlError("too-deep", "document is nested too deeply")
-    if _size(value) > limits["max_nodes"] * 2:
+    if _size(value) > limits["max_nodes"]:
         raise _YamlError("too-many-nodes", "document expands to too many nodes")
 
 
@@ -231,5 +245,5 @@ def scan(text, policy=None):
     try:
         load(text, policy)
     except _YamlError as exc:
-        return [exc.code]
+        return sorted({exc.code})
     return []
